@@ -159,11 +159,14 @@ export async function payerPendingCheck(
   nonce: bigint,
 ): Promise<null | 'PAYER_TX_PENDING' | 'PAYER_NONCE_UNAVAILABLE' | 'PAYER_NONCE_USED'> {
   try {
-    const res = await fetch(`${apiBase}/extended/v1/address/${payer}/nonces`, { signal: AbortSignal.timeout(3000) });
+    // Hiro v3 (#54): v1 `last_executed_tx_nonce` is `last_confirmed_nonce`,
+    // `last_mempool_tx_nonce` is `mempool.last_nonce`.
+    const res = await fetch(`${apiBase}/extended/v3/principals/${payer}/nonces`, { signal: AbortSignal.timeout(3000) });
     if (!res.ok) return 'PAYER_NONCE_UNAVAILABLE';
-    const n = (await res.json()) as { last_mempool_tx_nonce?: number | null; last_executed_tx_nonce?: number | null };
-    if (n.last_executed_tx_nonce != null && nonce <= BigInt(n.last_executed_tx_nonce)) return 'PAYER_NONCE_USED';
-    if (n.last_mempool_tx_nonce == null || BigInt(n.last_mempool_tx_nonce) === nonce) return null;
+    const n = (await res.json()) as { last_confirmed_nonce?: number | null; mempool?: { last_nonce?: number | null } | null };
+    if (n.last_confirmed_nonce != null && nonce <= BigInt(n.last_confirmed_nonce)) return 'PAYER_NONCE_USED';
+    const lastMempool = n.mempool?.last_nonce;
+    if (lastMempool == null || BigInt(lastMempool) === nonce) return null;
     return 'PAYER_TX_PENDING';
   } catch {
     return 'PAYER_NONCE_UNAVAILABLE';
@@ -578,7 +581,8 @@ async function settleViaLegionRoute(c: Ctx, cfg: LegionRouteCfg): Promise<Respon
   // ---- new top-up: verify the route tx on-chain (once) ----------------------
   let tx: any;
   try {
-    const r = await fetch(`${stacksApiBase(env, cfg.network)}/extended/v1/tx/${txid}`);
+    // Hiro v3 (#54): function args are opt-in via ?include=function_args.
+    const r = await fetch(`${stacksApiBase(env, cfg.network)}/extended/v3/transactions/${txid}?include=function_args`);
     if (!r.ok) return c.json({ error: 'Receipt tx not found', code: 'RECEIPT_NOT_FOUND', txid, status: r.status }, 402);
     tx = await r.json();
   } catch (e) {
@@ -588,21 +592,31 @@ async function settleViaLegionRoute(c: Ctx, cfg: LegionRouteCfg): Promise<Respon
   const fail = (reason: string, extra: Record<string, unknown> = {}) =>
     c.json({ error: 'Receipt verification failed', code: 'RECEIPT_INVALID', reason, txid, ...extra }, 402);
 
-  if (tx.tx_status !== 'success') return fail(`tx_status=${tx.tx_status}`);
-  if (tx.tx_type !== 'contract_call') return fail(`tx_type=${tx.tx_type}`);
+  // v3 field names (#54): tx_status -> status, tx_type -> type,
+  // block_height -> block.height, sender_address -> sender.address.
+  if (tx.status !== 'success') return fail(`tx_status=${tx.status}`);
+  if (tx.type !== 'contract_call') return fail(`tx_type=${tx.type}`);
 
   // Reorg / mempool guard: only honor a tx the API considers canonical and
   // anchored. Optionally require N confirmations of depth (LEGION_MIN_CONF).
-  if (tx.canonical === false || tx.is_unanchored === true) return fail('not canonical/anchored');
+  // v3 has no `canonical` field: "v3 only returns canonical data" (Hiro v1->v3
+  // migration guide). A mempool tx has no block, so require one.
+  const txHeight = Number(tx.block?.height);
+  if (!Number.isFinite(txHeight)) return fail('not canonical/anchored');
   const minConf = Number(env.LEGION_MIN_CONF || '0');
-  if (minConf > 0 && Number.isFinite(tx.block_height)) {
+  if (minConf > 0) {
+    // Fail closed: an unreadable tip must not skip the depth check (#54).
+    let tip: number | undefined;
     try {
-      const tr = await fetch(`${stacksApiBase(env, cfg.network)}/extended/v1/block?limit=1`);
-      const tip = tr.ok ? ((await tr.json()) as { results?: Array<{ height?: number }> })?.results?.[0]?.height : undefined;
-      if (typeof tip === 'number' && Number.isFinite(tip) && tip - tx.block_height < minConf) {
-        return fail('insufficient confirmations', { conf: tip - tx.block_height, need: minConf });
-      }
-    } catch { /* tip lookup best-effort; canonical guard already applied */ }
+      const tr = await fetch(`${stacksApiBase(env, cfg.network)}/extended/v3/blocks/latest`);
+      tip = tr.ok ? Number(((await tr.json()) as { height?: number })?.height) : undefined;
+    } catch { tip = undefined; }
+    if (tip === undefined || !Number.isFinite(tip)) {
+      return c.json({ error: 'Stacks API lookup failed', code: 'RECEIPT_LOOKUP_ERROR', reason: 'chain tip unavailable', retryable: true }, 502);
+    }
+    if (tip - txHeight < minConf) {
+      return fail('insufficient confirmations', { conf: tip - txHeight, need: minConf });
+    }
   }
 
   const call = tx.contract_call ?? {};
@@ -621,7 +635,7 @@ async function settleViaLegionRoute(c: Ctx, cfg: LegionRouteCfg): Promise<Respon
   // ---- accept: open an off-chain credit funded by this one top-up -----------
   // remaining = full routed amount minus this first call. Later calls draw down
   // the same credit with no further on-chain tx.
-  const payer = tx.sender_address || 'unknown';
+  const payer = tx.sender?.address || 'unknown';
   const remaining = amountArg - quoted;
   if (kv) {
     await kv.put(openedKey, '1', { expirationTtl: 60 * 60 * 24 * 30 });

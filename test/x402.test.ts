@@ -25,15 +25,26 @@ const FEE_PAYER = 'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM';
 const SELF_FEE = 499;
 
 /** Mutable network state the stubbed fetch answers from. */
-const net = { canSponsor: true, lastMempoolNonce: null as number | null, lastExecutedNonce: 6, hiroUp: true, noEstimate: false, usedTx: null as any };
+const net = { canSponsor: true, lastMempoolNonce: null as number | null, lastExecutedNonce: 6, hiroUp: true, noEstimate: false, usedTx: null as any, routeTx: null as any, tip: 100 as number | null };
 
 function stubFetch() {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url.endsWith('/status/sponsor')) return Response.json({ canSponsor: net.canSponsor });
     if (!net.hiroUp) return new Response('down', { status: 503 });
-    if (url.includes('/nonces')) {
+    // The gateway reads Hiro v3 (#54); the x402-stacks client still reads v1 to pick its nonce.
+    if (url.includes('/extended/v3/principals/') && url.endsWith('/nonces')) {
+      return Response.json({ next_nonce: 7, last_confirmed_nonce: net.lastExecutedNonce, mempool: { last_nonce: net.lastMempoolNonce, pending_nonces: [], missing_nonces: [] } });
+    }
+    if (url.includes('/extended/v1/address/') && url.endsWith('/nonces')) {
       return Response.json({ possible_next_nonce: 7, last_mempool_tx_nonce: net.lastMempoolNonce, last_executed_tx_nonce: net.lastExecutedNonce });
+    }
+    if (url.includes('/extended/v3/transactions/')) {
+      if (!url.includes('include=function_args')) throw new Error(`receipt lookup without function_args: ${url}`);
+      return net.routeTx ? Response.json(net.routeTx) : new Response('not found', { status: 404 });
+    }
+    if (url.endsWith('/extended/v3/blocks/latest')) {
+      return net.tip === null ? new Response('down', { status: 503 }) : Response.json({ height: net.tip });
     }
     if (url.includes('/extended/v1/tx?from_address=')) {
       return Response.json({ results: net.usedTx ? [net.usedTx] : [] });
@@ -90,7 +101,7 @@ function signedTx(ex: Exchange) {
 }
 
 beforeEach(() => {
-  Object.assign(net, { canSponsor: true, lastMempoolNonce: null, lastExecutedNonce: 6, hiroUp: true, noEstimate: false, usedTx: null });
+  Object.assign(net, { canSponsor: true, lastMempoolNonce: null, lastExecutedNonce: 6, hiroUp: true, noEstimate: false, usedTx: null, routeTx: null, tip: 100 });
   db = makeD1();
   resetSponsorStatus();
   relay.sponsorPayment.mockReset().mockResolvedValue({ success: true, txid: 'sponsored-tx', payer: 'payer', fee: '0' });
@@ -428,5 +439,64 @@ describe('retry credit after a paid upstream failure', () => {
     expect(await issueRetryCredit(kv, { txid: 'paid-tx', payTo: PAY_TO, attempts: RETRY_CREDIT_MAX_ATTEMPTS })).toBeNull();
     expect(await issueRetryCredit(kv, { txid: 'dev-skip', payTo: PAY_TO })).toBeNull();
     expect(kv.m.size).toBe(0);
+  });
+});
+
+describe('legion route receipt (Hiro v3, #54)', () => {
+  const FEES = 'ST2VN1G6EBXPMMAJKCSY1HR50YQCVFSK68KKP9SKW.legion-fees';
+  const TOKEN = 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token';
+  const PAYER = 'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM';
+  const legionEnv = { ...env, LEGION_FEES: FEES, LEGION_SBTC: TOKEN, LEGION_MIN_AMOUNT: '1' } as Record<string, unknown>;
+  // Shape of GET /extended/v3/transactions/{txid}?include=function_args (checked against mainnet 2026-12-13).
+  const v3RouteTx = (over: Record<string, unknown> = {}) => ({
+    tx_id: '0xroute', type: 'contract_call', status: 'success',
+    sender: { address: PAYER, nonce: 3 }, sponsor: null,
+    block: { height: 95, hash: '0xb', index_hash: '0xi', time: 1, time_iso: '', tx_index: 0 },
+    contract_call: {
+      contract_id: FEES, function_name: 'route',
+      function_args: [
+        { name: 'ft', repr: `'${TOKEN}`, hex: '0x', type: 'trait_reference' },
+        { name: 'amount', repr: 'u5000', hex: '0x', type: 'uint' },
+        { name: 'to', repr: `'${PAY_TO}`, hex: '0x', type: 'principal' },
+      ],
+    },
+    ...over,
+  });
+  const pay = (e: Record<string, unknown> = legionEnv) =>
+    makeApp().request('http://gw/paid', { method: 'POST', headers: { 'X-PAYMENT-ROUTE-TXID': '0xroute' } }, e);
+
+  it('accepts a confirmed route tx and reads the payer from sender.address', async () => {
+    net.routeTx = v3RouteTx();
+    const res = await pay();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-PAYER-ADDRESS')).toBe(PAYER);
+  });
+
+  it('refuses a failed route tx using the v3 status field', async () => {
+    net.routeTx = v3RouteTx({ status: 'abort_by_response' });
+    const res = await pay();
+    expect(res.status).toBe(402);
+    expect(await res.json()).toMatchObject({ code: 'RECEIPT_INVALID', reason: 'tx_status=abort_by_response' });
+  });
+
+  it('refuses a tx with no block', async () => {
+    net.routeTx = v3RouteTx({ block: null });
+    const res = await pay();
+    expect(await res.json()).toMatchObject({ code: 'RECEIPT_INVALID', reason: 'not canonical/anchored' });
+  });
+
+  it('applies LEGION_MIN_CONF against /v3/blocks/latest', async () => {
+    net.routeTx = v3RouteTx();
+    net.tip = 97; // 97 - 95 = 2 < 6
+    const res = await pay({ ...legionEnv, LEGION_MIN_CONF: '6' });
+    expect(await res.json()).toMatchObject({ reason: 'insufficient confirmations', conf: 2, need: 6 });
+  });
+
+  it('fails closed when LEGION_MIN_CONF is set and the tip cannot be read', async () => {
+    net.routeTx = v3RouteTx();
+    net.tip = null;
+    const res = await pay({ ...legionEnv, LEGION_MIN_CONF: '6' });
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ code: 'RECEIPT_LOOKUP_ERROR', retryable: true });
   });
 });
