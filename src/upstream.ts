@@ -41,6 +41,25 @@ function authHeaders(apiKey: string): Record<string, string> {
  * JSON, so the gateway is a drop-in for any OpenAI/HF/vLLM client. `model` is set
  * by the caller after price resolution so the paid-for model is the served model.
  */
+/**
+ * Pick the model name to send upstream for a paid request.
+ *
+ * `served` is the id list from the provider's own `GET /models` (OpenAI
+ * list-models shape). Rules, in order:
+ *   1. The requested id is served under that exact name: send it. A provider
+ *      that lists several models gets the one the buyer paid for, not the first.
+ *   2. The provider serves exactly one model under another name (Ollama lists
+ *      `qwen2.5:7b` for a listing declared as `Qwen/Qwen2.5-7B-Instruct`): send
+ *      that one name.
+ *   3. Otherwise send the requested id unchanged and let the provider answer.
+ *      Guessing `served[0]` here would silently serve a different model.
+ */
+export function resolveUpstreamModel(requested: string, served: readonly string[]): string {
+  if (served.includes(requested)) return requested;
+  if (served.length === 1) return served[0];
+  return requested;
+}
+
 export const UPSTREAM_TIMEOUT_MS = 120_000;
 
 export async function proxyChatCompletion(
