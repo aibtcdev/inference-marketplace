@@ -8,7 +8,7 @@ import type { Context, Next } from 'hono';
 import { cors } from 'hono/cors';
 import { x402Middleware, x402DynamicMiddleware, issueRetryCredit, prunePaymentMarks, RETRY_TOKEN_HEADER, RETRY_CREDIT_TTL_SECONDS } from './x402-middleware';
 import type { X402Context, TokenType } from './x402-middleware';
-import { proxyChatCompletion } from './upstream';
+import { proxyChatCompletion, resolveUpstreamModel } from './upstream';
 import type { ChatCompletionBody } from './upstream';
 import * as directory from './directory';
 import { rankByStake } from './legion';
@@ -140,7 +140,8 @@ async function routeToProvider(
   try {
     const mr = await fetch(`${provider.endpoint}/models`, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(8000) });
     const md = (await mr.json()) as { data?: Array<{ id?: string }> };
-    upstreamModel = md?.data?.[0]?.id || body.model;
+    const served = (md?.data ?? []).map((m) => m?.id).filter((id): id is string => typeof id === 'string' && id.length > 0);
+    upstreamModel = resolveUpstreamModel(body.model, served);
   } catch { /* keep requested model */ }
 
   const upstream = await proxyChatCompletion(provider.endpoint, key, { ...body, model: upstreamModel });
